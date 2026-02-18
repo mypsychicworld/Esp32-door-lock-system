@@ -1,0 +1,42 @@
+# Example Frigate config for doorbell face recognition
+# Copy this file to your Frigate config location and remove ".example" from the name.
+# Replace all placeholder values before use.
+
+mqtt:
+  enabled: true
+  host: YOUR_MQTT_IP          # e.g. 192.168.1.50
+  port: 1883
+  user: YOUR_MQTT_USER
+  password: YOUR_MQTT_PASSWORD
+
+detectors:
+  cpu1:
+    type: cpu
+
+cameras:
+  doorbell:
+    enabled: true
+    ffmpeg:
+      inputs:
+        - path: rtsp://CAM_USER:CAM_PASSWORD@CAM_IP:554/h264Preview_01_main
+          roles:
+            - detect
+    detect:
+      enabled: true
+      width: 1920
+      height: 1080
+      fps: 10
+    zones:
+      door_zone:
+        # Normalized coordinates (x,y) from 0-1
+        # Use Frigate's zone editor UI to generate these for your camera angle
+        coordinates: 0.756,0.201,0.428,0.216,0.414,0.965,0.47,0.999,0.75,0.999,0.78,1
+        loitering_time: 0
+        objects: person
+        inertia: 3
+
+detect:
+  enabled: true
+
+# Adjust version based on your installed Frigate release
+version: 0.16-0

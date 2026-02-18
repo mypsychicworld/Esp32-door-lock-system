@@ -1,0 +1,48 @@
+alias: Face Unlock - Owner
+description: >
+  Unlock the front door when the owner is recognized on the doorbell camera
+  with sufficient confidence. Adjust entity IDs, person name, and confidence
+  threshold to match your setup.
+mode: single
+
+trigger:
+  # Fire whenever Double-Take updates the person sensor
+  - platform: state
+    entity_id: sensor.double_take_owner   # Replace with your actual entity
+
+condition:
+  # 1) Match must come from the doorbell camera
+  - condition: template
+    value_template: >
+      {{ state_attr('sensor.double_take_owner', 'camera') == 'doorbell' }}
+
+  # 2) Recognized name must be "owner"
+  - condition: template
+    value_template: >
+      {{ state_attr('sensor.double_take_owner', 'match')
+         and state_attr('sensor.double_take_owner', 'match')['name'] == 'owner' }}
+
+  # 3) Confidence must be at or above 60%
+  - condition: template
+    value_template: >
+      {{ (state_attr('sensor.double_take_owner', 'match') or {})['confidence'] | float(0) >= 60 }}
+
+  # Optional: only unlock when currently locked
+  # - condition: state
+  #   entity_id: lock.front_door_lock
+  #   state: "locked"
+
+action:
+  # Send UNLOCK command via MQTT
+  - service: mqtt.publish
+    data:
+      topic: home/door/lock/cmd
+      payload: "UNLOCK"
+      qos: 1
+      retain: false
+
+  # Optional: Send Telegram notification
+  - service: notify.telegram
+    data:
+      title: "Door Unlocked"
+      message: "Face recognized: Owner at {{ now().strftime('%H:%M') }}"

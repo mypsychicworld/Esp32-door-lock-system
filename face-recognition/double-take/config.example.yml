@@ -1,0 +1,32 @@
+# Example Double-Take config for Frigate + DeepStack
+# Copy this file and remove ".example" from the name.
+# Replace all placeholder values before use.
+
+mqtt:
+  host: YOUR_MQTT_IP
+  port: 1883
+  username: YOUR_MQTT_USER
+  password: YOUR_MQTT_PASSWORD
+
+frigate:
+  url: http://YOUR_FRIGATE_IP:5000   # e.g. http://192.168.1.50:5000
+
+detectors:
+  deepstack:                          # Name must match detector config below
+    type: deepstack
+    url: http://YOUR_DEEPSTACK_IP     # e.g. http://192.168.1.50
+    timeout: 15
+
+cameras:
+  doorbell:
+    zones:
+      - door_zone
+
+attempts:
+  latest: 0
+  snapshot: 3        # lower = faster matches
+  mqtt: true
+  delay: 0
+
+match:
+  confidence: 0.6    # base threshold — tune for your environment

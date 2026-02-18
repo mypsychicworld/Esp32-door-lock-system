@@ -10,13 +10,16 @@
 #include <PubSubClient.h>
 #include <ArduinoOTA.h>
 
-#include "config.h"   // user-provided, not committed
+// Include user configuration (not committed to Git)
+#include "config.h"
 
 // ========================================================================================
 // PIN DEFINITIONS
 // ========================================================================================
 
-#define RELAY_PIN   5
+#define RELAY_PIN   5   // Relay control pin (ESP32 GPIO5)
+
+// RFID (RC522) pins
 #define RST_PIN     2
 #define SS_PIN      4
 #define RFID_SCK    14
@@ -24,20 +27,17 @@
 #define RFID_MISO   12
 
 // ========================================================================================
-// TIMING CONSTANTS
+// TIMING PARAMETERS
 // ========================================================================================
 
 #define WIFI_RECONNECT_INTERVAL  30000
 #define TELEGRAM_COOLDOWN        2500
-#define RFID_SCAN_INTERVAL       100
+#define RFID_SCAN_INTERVAL       300
 #define TELEGRAM_POLL_INTERVAL   1500
 #define MQTT_RECONNECT_INTERVAL  5000
-#define RELAY_VERIFY_DELAY       150
-#define ERROR_ALERT_COOLDOWN     300000
-#define MQTT_IGNORE_WINDOW       500
 
 // ========================================================================================
-// USER DATABASE (EXAMPLE – REPLACE WITH YOUR OWN UIDs)
+// USER DATABASE (EXAMPLE - REPLACE WITH YOUR OWN UIDs)
 // ========================================================================================
 
 struct User {
@@ -47,10 +47,8 @@ struct User {
 };
 
 User users[] = {
-  { "Owner",  "AAAAAAAA", true },   // replace with your card UID
-  { "Guest",  "BBBBBBBB", true },
-  { "Key1",   "CCCCCCCC", true },
-  { "Key2",   "DDDDDDDD", true }
+  { "Owner",  "AAAAAAAA", true },   // Replace with your card UID (hex, uppercase)
+  { "Guest",  "BBBBBBBB", true }    // Add more users as needed
 };
 int userCount = sizeof(users) / sizeof(users[0]);
 
@@ -68,17 +66,10 @@ unsigned long lastTelegramMsg          = 0;
 unsigned long lastRFIDScanTime         = 0;
 unsigned long lastTelegramPoll         = 0;
 unsigned long lastMqttReconnectAttempt = 0;
-unsigned long lastErrorAlert           = 0;
-
-int relayFailureCount = 0;
-int mqttFailureCount  = 0;
 
 String pendingTelegramMsg = "";
 bool telegramMsgPending   = false;
 long lastUpdateId         = 0;
-
-bool mqttJustConnected        = false;
-unsigned long mqttConnectedTime = 0;
 
 MFRC522 mfrc522(SS_PIN, RST_PIN);
 WiFiClientSecure secured_client;
@@ -112,20 +103,31 @@ int findUserIndexByName(const String &name) {
   return -1;
 }
 
+// ========================================================================================
+// TELEGRAM QUEUE
+// ========================================================================================
+
 void queueTelegramMessage(const String &message) {
   pendingTelegramMsg = message;
   telegramMsgPending = true;
 }
 
-void sendErrorAlert(const String &error) {
-  unsigned long now = millis();
-  if (now - lastErrorAlert < ERROR_ALERT_COOLDOWN) {
-    Serial.println("Alert suppressed: " + error);
-    return;
+void processOutgoingTelegram() {
+  if (!isWifiConnected) return;
+  if (!telegramMsgPending) return;
+  if (millis() - lastTelegramMsg < TELEGRAM_COOLDOWN) return;
+
+  Serial.println("Sending Telegram: " + pendingTelegramMsg);
+  secured_client.setInsecure();
+  bool ok = bot.sendMessage(CHAT_ID, pendingTelegramMsg, "");
+
+  if (ok) {
+    Serial.println("Telegram sent.");
+    telegramMsgPending = false;
+  } else {
+    Serial.println("Telegram failed, will retry.");
   }
-  lastErrorAlert = now;
-  queueTelegramMessage("ERROR: " + error);
-  Serial.println("ERROR: " + error);
+  lastTelegramMsg = millis();
 }
 
 // ========================================================================================
@@ -151,33 +153,13 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
   msg.trim();
 
-  Serial.println("MQTT [" + t + "]: '" + msg + "'");
+  Serial.println("MQTT [" + t + "]: " + msg);
 
   if (t == MQTT_TOPIC_CMD) {
-    if (msg.length() == 0) {
-      Serial.println("Ignoring empty command");
-      return;
-    }
-
-    if (mqttJustConnected) {
-      if (millis() - mqttConnectedTime < MQTT_IGNORE_WINDOW) {
-        Serial.println("Ignoring retained command right after reconnect: " + msg);
-        return;
-      } else {
-        mqttJustConnected = false;
-      }
-    }
-
     if (msg.equalsIgnoreCase("LOCK")) {
-      if (doorLocked) { Serial.println("Already locked"); return; }
       lockDoor("MQTT");
-    }
-    else if (msg.equalsIgnoreCase("UNLOCK")) {
-      if (!doorLocked) { Serial.println("Already unlocked"); return; }
+    } else if (msg.equalsIgnoreCase("UNLOCK")) {
       unlockDoor("MQTT");
-    }
-    else {
-      Serial.println("Unknown command: " + msg);
     }
   }
 }
@@ -186,38 +168,17 @@ bool mqttReconnect() {
   if (!isWifiConnected) return false;
   if (mqttClient.connected()) return true;
 
-  Serial.print("Connecting MQTT...");
-
-  bool connected = mqttClient.connect(
-    MQTT_CLIENTID, MQTT_USER, MQTT_PASSWORD,
-    MQTT_TOPIC_LWT, 0, true, "OFFLINE"
-  );
-
-  if (!connected) {
-    mqttFailureCount++;
-    Serial.println(" failed rc=" + String(mqttClient.state()));
-    if (mqttFailureCount >= 5) {
-      sendErrorAlert("MQTT failing! Count: " + String(mqttFailureCount));
-    }
+  Serial.print("Connecting to MQTT...");
+  if (!mqttClient.connect(MQTT_CLIENTID, MQTT_USER, MQTT_PASSWORD,
+                          MQTT_TOPIC_LWT, 1, true, "OFFLINE")) {
+    Serial.print(" failed, rc=");
+    Serial.println(mqttClient.state());
     return false;
   }
 
-  Serial.println(" connected!");
-  mqttFailureCount = 0;
-
-  mqttClient.publish(MQTT_TOPIC_CMD, "", true);
-  delay(200);
-
-  mqttJustConnected  = true;
-  mqttConnectedTime  = millis();
-
-  if (!mqttClient.subscribe(MQTT_TOPIC_CMD)) {
-    sendErrorAlert("MQTT subscribe failed!");
-  } else {
-    Serial.println("Subscribed to commands");
-  }
-
+  Serial.println(" connected.");
   mqttClient.publish(MQTT_TOPIC_LWT, "ONLINE", true);
+  mqttClient.subscribe(MQTT_TOPIC_CMD);
   mqttPublishState();
   return true;
 }
@@ -233,28 +194,31 @@ void handleMQTT() {
     }
   } else {
     mqttClient.loop();
-    if (mqttJustConnected && (millis() - mqttConnectedTime > MQTT_IGNORE_WINDOW)) {
-      mqttJustConnected = false;
-      Serial.println("MQTT ready for commands");
-    }
   }
 }
 
 // ========================================================================================
-// LOGGING
+// WIFI
 // ========================================================================================
 
-void logAccess(const String &user, const String &action, const String &method) {
-  unsigned long ts   = (millis() - bootMillis) / 1000;
-  unsigned long hrs  = ts / 3600;
-  unsigned long mins = (ts % 3600) / 60;
-  unsigned long secs = ts % 60;
-
-  char timeStr[20];
-  sprintf(timeStr, "%02lu:%02lu:%02lu", hrs, mins, secs);
-
-  Serial.printf("[%s] %s - %s via %s\n", timeStr, user.c_str(), action.c_str(), method.c_str());
-  mqttPublishEvent(String(timeStr) + " | " + user + " | " + action + " | " + method);
+void checkWiFiConnection() {
+  unsigned long now = millis();
+  if (WiFi.status() != WL_CONNECTED && (now - lastWifiCheck >= WIFI_RECONNECT_INTERVAL)) {
+    lastWifiCheck = now;
+    if (isWifiConnected) {
+      Serial.println("WiFi lost.");
+      isWifiConnected = false;
+    }
+    Serial.println("Attempting WiFi reconnect...");
+    WiFi.disconnect(true);
+    delay(100);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  } else if (WiFi.status() == WL_CONNECTED && !isWifiConnected) {
+    Serial.println("WiFi reconnected: " + WiFi.localIP().toString());
+    isWifiConnected = true;
+    mqttReconnect();
+  }
 }
 
 // ========================================================================================
@@ -262,29 +226,13 @@ void logAccess(const String &user, const String &action, const String &method) {
 // ========================================================================================
 
 void lockDoor(const String &source) {
-  if (doorLocked) { Serial.println("Already locked"); return; }
-
-  Serial.println("LOCKING via: " + source);
+  if (doorLocked) return;
+  Serial.println("LOCK via: " + source);
   digitalWrite(RELAY_PIN, HIGH);
-  delay(RELAY_VERIFY_DELAY);
-
-  if (digitalRead(RELAY_PIN) != HIGH) {
-    relayFailureCount++;
-    digitalWrite(RELAY_PIN, HIGH);
-    delay(RELAY_VERIFY_DELAY * 2);
-    if (digitalRead(RELAY_PIN) != HIGH) {
-      sendErrorAlert("Relay LOCK failure! Count: " + String(relayFailureCount));
-      return;
-    }
-    relayFailureCount = 0;
-  } else {
-    relayFailureCount = 0;
-  }
-
   doorLocked = true;
   queueTelegramMessage("Door LOCKED via " + source);
   mqttPublishState();
-  logAccess(source, "LOCKED", source);
+  mqttPublishEvent(source + " LOCKED");
 
   if (SinricPro.isConnected()) {
     SinricProLock &myLock = SinricPro[DEVICE_ID];
@@ -293,29 +241,13 @@ void lockDoor(const String &source) {
 }
 
 void unlockDoor(const String &source) {
-  if (!doorLocked) { Serial.println("Already unlocked"); return; }
-
-  Serial.println("UNLOCKING via: " + source);
+  if (!doorLocked) return;
+  Serial.println("UNLOCK via: " + source);
   digitalWrite(RELAY_PIN, LOW);
-  delay(RELAY_VERIFY_DELAY);
-
-  if (digitalRead(RELAY_PIN) != LOW) {
-    relayFailureCount++;
-    digitalWrite(RELAY_PIN, LOW);
-    delay(RELAY_VERIFY_DELAY * 2);
-    if (digitalRead(RELAY_PIN) != LOW) {
-      sendErrorAlert("Relay UNLOCK failure! Count: " + String(relayFailureCount));
-      return;
-    }
-    relayFailureCount = 0;
-  } else {
-    relayFailureCount = 0;
-  }
-
   doorLocked = false;
   queueTelegramMessage("Door UNLOCKED via " + source);
   mqttPublishState();
-  logAccess(source, "UNLOCKED", source);
+  mqttPublishEvent(source + " UNLOCKED");
 
   if (SinricPro.isConnected()) {
     SinricProLock &myLock = SinricPro[DEVICE_ID];
@@ -324,130 +256,15 @@ void unlockDoor(const String &source) {
 }
 
 // ========================================================================================
-// TELEGRAM
+// ALEXA CALLBACK
 // ========================================================================================
 
-void processOutgoingTelegram() {
-  if (!isWifiConnected) return;
-  if (!telegramMsgPending) return;
-  if (millis() - lastTelegramMsg < TELEGRAM_COOLDOWN) return;
-
-  Serial.println("Sending Telegram...");
-  secured_client.setInsecure();
-
-  bool ok = bot.sendMessage(CHAT_ID, pendingTelegramMsg, "");
-
-  if (ok) {
-    Serial.println("Telegram sent");
-    telegramMsgPending = false;
-  } else {
-    Serial.println("Telegram failed, retrying");
-  }
-  lastTelegramMsg = millis();
-}
-
-void handleTelegramCommands() {
-  if (!isWifiConnected) return;
-  if (millis() - lastTelegramPoll < TELEGRAM_POLL_INTERVAL) return;
-  lastTelegramPoll = millis();
-
-  int numNewMessages = bot.getUpdates(lastUpdateId + 1);
-
-  while (numNewMessages) {
-    Serial.println("Telegram: " + String(numNewMessages) + " messages");
-
-    for (int i = 0; i < numNewMessages; i++) {
-      long update_id = bot.messages[i].update_id;
-      if (update_id > lastUpdateId) lastUpdateId = update_id;
-
-      String chat_id = String(bot.messages[i].chat_id);
-      String text    = bot.messages[i].text;
-      text.trim();
-
-      Serial.println("From " + chat_id + ": " + text);
-
-      if (chat_id != CHAT_ID) {
-        bot.sendMessage(chat_id, "Unauthorized.", "");
-        continue;
-      }
-
-      if (text.equalsIgnoreCase("/lock")) {
-        lockDoor("Telegram");
-        bot.sendMessage(CHAT_ID, "Lock command executed", "");
-      }
-      else if (text.equalsIgnoreCase("/unlock")) {
-        unlockDoor("Telegram");
-        bot.sendMessage(CHAT_ID, "Unlock command executed", "");
-      }
-      else if (text.equalsIgnoreCase("/status")) {
-        String s = "Smart Lock Status\n";
-        s += "-----------------\n";
-        s += String("State: ")  + (doorLocked ? "LOCKED\n" : "UNLOCKED\n");
-        s += String("WiFi: ")   + (isWifiConnected ? "Connected\n" : "Disconnected\n");
-        if (isWifiConnected) {
-          s += "IP: " + WiFi.localIP().toString() + "\n";
-          s += String("Signal: ") + WiFi.RSSI() + " dBm\n";
-        }
-        s += String("MQTT: ")   + (mqttClient.connected() ? "Connected\n" : "Disconnected\n");
-        s += String("RFID: ")   + (lastRfidOkFlag ? "OK\n" : "Error\n");
-        s += String("Relay Errors: ") + relayFailureCount + "\n";
-        s += String("MQTT Errors: ")  + mqttFailureCount  + "\n";
-        unsigned long up = (millis() - bootMillis) / 1000;
-        s += "Uptime: " + String(up/3600) + "h " + String((up%3600)/60) + "m " + String(up%60) + "s";
-        bot.sendMessage(CHAT_ID, s, "");
-      }
-      else if (text.startsWith("/block")) {
-        String arg = text.substring(6);
-        arg.trim();
-        if (arg.length() == 0) {
-          bot.sendMessage(CHAT_ID, "Usage: /block <name or UID>", "");
-        } else {
-          int idx = findUserIndexByName(arg);
-          if (idx < 0) idx = findUserIndexByUid(arg);
-          if (idx >= 0) {
-            users[idx].enabled = false;
-            String reply = "User blocked\nName: " + String(users[idx].name) +
-                           "\nUID: " + String(users[idx].rfidUid);
-            bot.sendMessage(CHAT_ID, reply, "");
-            logAccess("Admin", "BLOCKED: " + String(users[idx].name), "Telegram");
-          } else {
-            bot.sendMessage(CHAT_ID, "User not found", "");
-          }
-        }
-      }
-      else if (text.startsWith("/allow")) {
-        String arg = text.substring(6);
-        arg.trim();
-        if (arg.length() == 0) {
-          bot.sendMessage(CHAT_ID, "Usage: /allow <name or UID>", "");
-        } else {
-          int idx = findUserIndexByName(arg);
-          if (idx < 0) idx = findUserIndexByUid(arg);
-          if (idx >= 0) {
-            users[idx].enabled = true;
-            String reply = "User enabled\nName: " + String(users[idx].name) +
-                           "\nUID: " + String(users[idx].rfidUid);
-            bot.sendMessage(CHAT_ID, reply, "");
-            logAccess("Admin", "ENABLED: " + String(users[idx].name), "Telegram");
-          } else {
-            bot.sendMessage(CHAT_ID, "User not found", "");
-          }
-        }
-      }
-      else {
-        String help = "Smart Lock Commands\n";
-        help       += "-------------------\n";
-        help       += "/lock   - Lock the door\n";
-        help       += "/unlock - Unlock the door\n";
-        help       += "/status - System status\n";
-        help       += "/block <name or UID>\n";
-        help       += "/allow <name or UID>";
-        bot.sendMessage(CHAT_ID, help, "");
-      }
-    }
-
-    numNewMessages = bot.getUpdates(lastUpdateId + 1);
-  }
+bool onAlexaLockStateChange(const String &deviceId, bool &lockState) {
+  Serial.printf("Alexa -> %s\n", lockState ? "LOCK" : "UNLOCK");
+  if (lockState) lockDoor("Alexa");
+  else           unlockDoor("Alexa");
+  lockState = doorLocked;
+  return true;
 }
 
 // ========================================================================================
@@ -466,66 +283,123 @@ void handleRFID() {
     uidStr += String(mfrc522.uid.uidByte[i], HEX);
   }
   uidStr.toUpperCase();
-  Serial.println("Card: " + uidStr);
+  Serial.println("Card UID: " + uidStr);
 
   int idxAny     = findUserIndexByUid(uidStr);
   int idxEnabled = findUserByRfidEnabled(uidStr);
+  String evt     = "";
 
   if (idxEnabled >= 0) {
     Serial.println("Authorized: " + String(users[idxEnabled].name));
     String src = "RFID:" + String(users[idxEnabled].name);
-    if (doorLocked) unlockDoor(src);
-    else            lockDoor(src);
+    if (doorLocked) { unlockDoor(src); evt = src + " UNLOCKED"; }
+    else            { lockDoor(src);   evt = src + " LOCKED";   }
   }
   else if (idxAny >= 0 && !users[idxAny].enabled) {
     Serial.println("BLOCKED: " + String(users[idxAny].name));
-    queueTelegramMessage("BLOCKED user tried access\nName: " + String(users[idxAny].name) +
-                         "\nUID: " + uidStr);
-    mqttPublishEvent("BLOCKED:" + String(users[idxAny].name));
-    logAccess(users[idxAny].name, "BLOCKED", "RFID");
+    queueTelegramMessage("BLOCKED user tried access: " + String(users[idxAny].name) +
+                         " (UID=" + uidStr + ")");
+    evt = "BLOCKED:" + String(users[idxAny].name) + " UID=" + uidStr;
   }
   else {
     Serial.println("UNAUTHORIZED: " + uidStr);
-    queueTelegramMessage("UNAUTHORIZED CARD\nUID: " + uidStr);
-    mqttPublishEvent("UNAUTHORIZED UID=" + uidStr);
-    logAccess("UNKNOWN UID=" + uidStr, "UNAUTHORIZED", "RFID");
+    queueTelegramMessage("WARNING: Unauthorized RFID card! UID=" + uidStr);
+    evt = "UNAUTHORIZED UID=" + uidStr;
   }
 
+  mqttPublishEvent(evt);
   mfrc522.PICC_HaltA();
   mfrc522.PCD_StopCrypto1();
 }
 
 // ========================================================================================
-// WIFI & ALEXA
+// TELEGRAM COMMANDS
 // ========================================================================================
 
-void checkWiFiConnection() {
-  unsigned long now = millis();
-  if (WiFi.status() != WL_CONNECTED && (now - lastWifiCheck >= WIFI_RECONNECT_INTERVAL)) {
-    lastWifiCheck = now;
-    if (isWifiConnected) {
-      Serial.println("WiFi lost!");
-      isWifiConnected = false;
-    }
-    Serial.println("Reconnecting WiFi...");
-    WiFi.disconnect(true);
-    delay(100);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  }
-  else if (WiFi.status() == WL_CONNECTED && !isWifiConnected) {
-    Serial.println("WiFi back: " + WiFi.localIP().toString());
-    isWifiConnected = true;
-    mqttReconnect();
-  }
-}
+void handleTelegramCommands() {
+  if (!isWifiConnected) return;
+  if (millis() - lastTelegramPoll < TELEGRAM_POLL_INTERVAL) return;
+  lastTelegramPoll = millis();
 
-bool onAlexaLockStateChange(const String &deviceId, bool &lockState) {
-  Serial.println("Alexa: " + String(lockState ? "LOCK" : "UNLOCK"));
-  if (lockState) lockDoor("Alexa");
-  else           unlockDoor("Alexa");
-  lockState = doorLocked;
-  return true;
+  int numNewMessages = bot.getUpdates(lastUpdateId + 1);
+
+  while (numNewMessages) {
+    Serial.printf("Telegram: %d new messages\n", numNewMessages);
+
+    for (int i = 0; i < numNewMessages; i++) {
+      long update_id = bot.messages[i].update_id;
+      if (update_id > lastUpdateId) lastUpdateId = update_id;
+
+      String chat_id = String(bot.messages[i].chat_id);
+      String text    = bot.messages[i].text;
+      text.trim();
+
+      Serial.println("From " + chat_id + ": " + text);
+
+      if (chat_id != CHAT_ID) {
+        bot.sendMessage(chat_id, "Unauthorized chat.", "");
+        continue;
+      }
+
+      if (text.equalsIgnoreCase("/lock")) {
+        lockDoor("Telegram");
+        bot.sendMessage(CHAT_ID, "Door LOCK command received.", "");
+      }
+      else if (text.equalsIgnoreCase("/unlock")) {
+        unlockDoor("Telegram");
+        bot.sendMessage(CHAT_ID, "Door UNLOCK command received.", "");
+      }
+      else if (text.equalsIgnoreCase("/status")) {
+        String s = "Status\n------\n";
+        s += String("State: ") + (doorLocked ? "LOCKED\n" : "UNLOCKED\n");
+        s += String("WiFi: ")  + (isWifiConnected ? "OK\n" : "FAIL\n");
+        if (isWifiConnected) s += "IP: " + WiFi.localIP().toString() + "\n";
+        s += String("MQTT: ")  + (mqttClient.connected() ? "OK\n" : "FAIL\n");
+        s += String("RFID: ")  + (lastRfidOkFlag ? "OK\n" : "UNKNOWN\n");
+        unsigned long up = (millis() - bootMillis) / 1000;
+        s += "Uptime: " + String(up/3600) + "h " + String((up%3600)/60) + "m " + String(up%60) + "s";
+        bot.sendMessage(CHAT_ID, s, "");
+      }
+      else if (text.startsWith("/block")) {
+        String arg = text.substring(6);
+        arg.trim();
+        if (arg.length() == 0) {
+          bot.sendMessage(CHAT_ID, "Usage: /block <name or UID>", "");
+        } else {
+          int idx = findUserIndexByName(arg);
+          if (idx < 0) idx = findUserIndexByUid(arg);
+          if (idx >= 0) {
+            users[idx].enabled = false;
+            bot.sendMessage(CHAT_ID, "User " + String(users[idx].name) + " disabled.", "");
+          } else {
+            bot.sendMessage(CHAT_ID, "User not found.", "");
+          }
+        }
+      }
+      else if (text.startsWith("/allow")) {
+        String arg = text.substring(6);
+        arg.trim();
+        if (arg.length() == 0) {
+          bot.sendMessage(CHAT_ID, "Usage: /allow <name or UID>", "");
+        } else {
+          int idx = findUserIndexByName(arg);
+          if (idx < 0) idx = findUserIndexByUid(arg);
+          if (idx >= 0) {
+            users[idx].enabled = true;
+            bot.sendMessage(CHAT_ID, "User " + String(users[idx].name) + " enabled.", "");
+          } else {
+            bot.sendMessage(CHAT_ID, "User not found.", "");
+          }
+        }
+      }
+      else {
+        bot.sendMessage(CHAT_ID,
+          "Commands:\n/lock\n/unlock\n/status\n/block <name or UID>\n/allow <name or UID>", "");
+      }
+    }
+
+    numNewMessages = bot.getUpdates(lastUpdateId + 1);
+  }
 }
 
 // ========================================================================================
@@ -534,19 +408,18 @@ bool onAlexaLockStateChange(const String &deviceId, bool &lockState) {
 
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  while (!Serial) {}
 
-  Serial.println();
-  Serial.println("SMART LOCK - RFID + Telegram + Alexa + MQTT (Public Repo Build)");
+  Serial.println("\n--- Smart Lock v1.0 (RFID + Telegram + Alexa + MQTT + OTA) ---");
 
   bootMillis = millis();
 
   pinMode(RELAY_PIN, OUTPUT);
   digitalWrite(RELAY_PIN, HIGH);
   doorLocked = true;
-  Serial.println("Relay initialized (LOCKED)");
+  Serial.println("Relay HIGH -> door LOCKED.");
 
-  // RFID
+  // RFID init
   SPI.begin(RFID_SCK, RFID_MISO, RFID_MOSI, SS_PIN);
   mfrc522.PCD_Init();
   delay(10);
@@ -554,7 +427,7 @@ void setup() {
   bool rfidOk = !(ver == 0x00 || ver == 0xFF);
   lastRfidOkFlag = rfidOk;
   if (rfidOk) Serial.printf("RFID detected (version 0x%02X)\n", ver);
-  else        Serial.println("RFID NOT detected!");
+  else        Serial.println("RFID NOT detected - check wiring.");
 
   // WiFi
   Serial.print("Connecting WiFi");
@@ -567,19 +440,15 @@ void setup() {
   }
   if (WiFi.status() == WL_CONNECTED) {
     isWifiConnected = true;
-    Serial.println();
-    Serial.println("WiFi: " + WiFi.localIP().toString());
+    Serial.println("\nWiFi connected: " + WiFi.localIP().toString());
   } else {
     isWifiConnected = false;
-    Serial.println();
-    Serial.println("WiFi FAILED");
+    Serial.println("\nWiFi FAILED.");
   }
 
   // MQTT
   mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttClient.setCallback(mqttCallback);
-  mqttClient.setKeepAlive(60);
-  mqttClient.setSocketTimeout(10);
   mqttReconnect();
 
   // Sinric Pro (Alexa)
@@ -588,30 +457,34 @@ void setup() {
     myLock.onLockState(onAlexaLockStateChange);
     SinricPro.begin(APP_KEY, APP_SECRET);
     SinricPro.onConnected([]() {
-      Serial.println("Alexa connected");
+      Serial.println("Sinric Pro connected.");
       SinricProLock &lock = SinricPro[DEVICE_ID];
       lock.sendLockStateEvent(doorLocked);
     });
     SinricPro.onDisconnected([]() {
-      Serial.println("Alexa disconnected");
+      Serial.println("Sinric Pro disconnected.");
     });
   }
 
   // OTA
-  if (isWifiConnected) {
-    ArduinoOTA.setHostname("esp32-smartlock");
-    ArduinoOTA.setPassword("SET_YOUR_OTA_PASSWORD");
-    ArduinoOTA.begin();
-    Serial.println("OTA enabled");
-  }
+  ArduinoOTA.setHostname("esp32-smartlock");
+  ArduinoOTA.onStart([]() { Serial.println("OTA Start"); });
+  ArduinoOTA.onEnd([]()   { Serial.println("\nOTA End"); });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    Serial.printf("OTA: %u%%\r", (progress / (total / 100)));
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("OTA Error[%u]\n", error);
+  });
+  ArduinoOTA.begin();
 
-  // Startup Telegram
+  // Startup Telegram notification
   secured_client.setInsecure();
   String msg = "Smart Lock Started\n";
-  msg += isWifiConnected ? "WiFi: Connected\n" : "WiFi: FAIL\n";
+  msg += isWifiConnected ? "WiFi: OK\n" : "WiFi: FAIL\n";
   if (isWifiConnected) msg += "IP: " + WiFi.localIP().toString() + "\n";
   msg += rfidOk ? "RFID: OK\n" : "RFID: ERROR\n";
-  msg += mqttClient.connected() ? "MQTT: Connected\n" : "MQTT: Pending\n";
+  msg += mqttClient.connected() ? "MQTT: OK\n" : "MQTT: Pending\n";
   msg += doorLocked ? "State: LOCKED" : "State: UNLOCKED";
   queueTelegramMessage(msg);
 
@@ -623,8 +496,9 @@ void setup() {
 // ========================================================================================
 
 void loop() {
+  ArduinoOTA.handle();
+
   if (isWifiConnected) {
-    ArduinoOTA.handle();
     SinricPro.handle();
   }
 
